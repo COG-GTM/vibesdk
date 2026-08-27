@@ -47,6 +47,7 @@ import { getPreviewDomain, resolvePreviewUrl } from '../../utils/urls';
 import { isDev } from 'worker/utils/envs'
 import { FileTreeBuilder } from './fileTreeBuilder';
 import { DeploymentTarget } from 'worker/agents/core/types';
+import { isFileModifiable, normalizeFilePath, setJsoncTopLevelName } from './utils';
 // Export the Sandbox class in your Worker
 export { Sandbox as UserAppSandboxService } from "@cloudflare/sandbox";
 
@@ -352,7 +353,16 @@ export class SandboxSdkClient extends BaseSandboxService {
         try {
             const session = await this.getInstanceSession(instanceId);
             // Use batch script for efficient writing (3 requests for any number of files)
-            const filesToWrite = files.map(file => ({
+            const normalizedFiles = files
+                .map(file => ({ ...file, filePath: normalizeFilePath(file.filePath) }))
+                .filter(file => {
+                    if (!file.filePath) {
+                        this.logger.warn('Skipping file with empty path');
+                        return false;
+                    }
+                    return true;
+                });
+            const filesToWrite = normalizedFiles.map(file => ({
                 filePath: `/workspace/${instanceId}/${file.filePath}`,
                 fileContents: file.fileContents
             }));
@@ -378,7 +388,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             this.logger.error('writeFiles', error, { instanceId });
             return {
                 success: false,
-                results: files.map(f => ({ file: f.filePath, success: false, error: 'Instance error' })),
+                results: files.map(f => ({ file: normalizeFilePath(f.filePath), success: false, error: 'Instance error' })),
                 message: 'Failed to write files'
             };
         }
@@ -853,20 +863,48 @@ export class SandboxSdkClient extends BaseSandboxService {
         try {
             const session = await this.getInstanceSession(instanceId);
             
-            // Update package.json with new project name (top-level only)
             this.logger.info(`Updating package.json with project name: ${projectName}`);
-            const packageJsonResult = await session.exec(`sed -i '1,10s/^[ \t]*"name"[ ]*:[ ]*"[^"]*"/  "name": "${projectName}"/' package.json`);
-            
-            if (packageJsonResult.exitCode !== 0) {
-                this.logger.warn('Failed to update package.json', packageJsonResult.stderr);
+            const packageJsonPath = `/workspace/${instanceId}/package.json`;
+            try {
+                const packageJsonResult = await session.readFile(packageJsonPath);
+                if (!packageJsonResult.success) {
+                    this.logger.warn('Failed to read package.json', { path: packageJsonPath });
+                } else {
+                    const writeResult = await session.writeFile(
+                        packageJsonPath,
+                        setJsoncTopLevelName(packageJsonResult.content, projectName),
+                    );
+                    if (!writeResult.success) {
+                        this.logger.warn('Failed to update package.json', { path: packageJsonPath });
+                    }
+                }
+            } catch (error) {
+                this.logger.warn('Failed to update package.json', {
+                    path: packageJsonPath,
+                    error: error instanceof Error ? error.message : 'Unknown error',
+                });
             }
             
-            // Update wrangler.jsonc with new project name (top-level only)
             this.logger.info(`Updating wrangler.jsonc with project name: ${projectName}`);
-            const wranglerResult = await session.exec(`sed -i '0,/"name":/s/"name"[ ]*:[ ]*"[^"]*"/"name": "${projectName}"/' wrangler.jsonc`);
-               
-            if (wranglerResult.exitCode !== 0) {
-                this.logger.warn('Failed to update wrangler.jsonc', wranglerResult.stderr);
+            const wranglerPath = `/workspace/${instanceId}/wrangler.jsonc`;
+            try {
+                const wranglerResult = await session.readFile(wranglerPath);
+                if (!wranglerResult.success) {
+                    this.logger.warn('Failed to read wrangler.jsonc', { path: wranglerPath });
+                } else {
+                    const writeResult = await session.writeFile(
+                        wranglerPath,
+                        setJsoncTopLevelName(wranglerResult.content, projectName),
+                    );
+                    if (!writeResult.success) {
+                        this.logger.warn('Failed to update wrangler.jsonc', { path: wranglerPath });
+                    }
+                }
+            } catch (error) {
+                this.logger.warn('Failed to update wrangler.jsonc', {
+                    path: wranglerPath,
+                    error: error instanceof Error ? error.message : 'Unknown error',
+                });
             }
             
             this.logger.info('Project configuration updated successfully');
@@ -916,7 +954,16 @@ export class SandboxSdkClient extends BaseSandboxService {
                 const session = await this.getInstanceSession(instanceId);
                 const wranglerConfigFile = await session.readFile(`/workspace/${instanceId}/wrangler.jsonc`);
                 if (wranglerConfigFile.success) {
-                    await env.VibecoderStore.put(this.getWranglerKVKey(instanceId), wranglerConfigFile.content);
+                    const config = parseWranglerConfig(wranglerConfigFile.content);
+                    if (config.name !== projectName) {
+                        this.logger.warn('Wrangler config name does not match project name; overriding', {
+                            instanceId,
+                            configName: config.name,
+                            projectName,
+                        });
+                    }
+                    const updatedContent = setJsoncTopLevelName(wranglerConfigFile.content, projectName);
+                    await env.VibecoderStore.put(this.getWranglerKVKey(instanceId), updatedContent);
                     this.logger.info('Wrangler configuration stored in KV', { instanceId });
                 } else {
                     this.logger.warn('Could not read wrangler.jsonc for KV storage', { instanceId });
@@ -1023,17 +1070,38 @@ export class SandboxSdkClient extends BaseSandboxService {
             }
             this.logger.info('Creating sandbox instance', { instanceId, projectName });
 
-            const dontTouchFile = files.find(f => f.filePath === '.donttouch_files.json');
-            const dontTouchFiles = dontTouchFile ? JSON.parse(dontTouchFile.fileContents) : [];
+            const normalizedFiles = files
+                .map(file => ({ ...file, filePath: normalizeFilePath(file.filePath) }))
+                .filter(file => file.filePath);
+            const dontTouchFile = normalizedFiles.find(f => f.filePath === '.donttouch_files.json');
+            const dontTouchFiles: string[] = dontTouchFile ? JSON.parse(dontTouchFile.fileContents) : [];
+            const protectedPaths = new Set<string>();
+            const droppedProtectedPaths: string[] = [];
+            const filesToWrite = normalizedFiles.filter(file => {
+                if (isFileModifiable(file.filePath, dontTouchFiles).allowed) {
+                    return true;
+                }
+                if (protectedPaths.has(file.filePath)) {
+                    droppedProtectedPaths.push(file.filePath);
+                    return false;
+                }
+                protectedPaths.add(file.filePath);
+                return true;
+            });
+            if (droppedProtectedPaths.length > 0) {
+                this.logger.warn('Dropped duplicate protected files during instance creation', {
+                    files: droppedProtectedPaths,
+                });
+            }
             
-            const redactedFile = files.find(f => f.filePath === '.redacted_files.json');
-            const redactedFiles = redactedFile ? JSON.parse(redactedFile.fileContents) : [];
+            const redactedFile = normalizedFiles.find(f => f.filePath === '.redacted_files.json');
+            const redactedFiles: string[] = redactedFile ? JSON.parse(redactedFile.fileContents) : [];
 
             // Create directory for instance
             await this.sandbox.exec(`mkdir -p /workspace/${instanceId}`);
 
             // Write files in bulk to sandbox
-            const rawResults = await this.writeFilesBulk(instanceId, files);
+            const rawResults = await this.writeFilesBulk(instanceId, filesToWrite);
             if (!rawResults.success) {
                 return {
                     success: false,
@@ -1243,14 +1311,12 @@ export class SandboxSdkClient extends BaseSandboxService {
             const session = await this.getInstanceSession(instanceId);
             // Filter out donttouch files
             const metadata = await this.getInstanceMetadata(instanceId);
-            const donttouchFiles = new Set(metadata.donttouch_files);
-            
-            const filteredFiles = files.filter(file => !donttouchFiles.has(file.filePath));
+            const filteredFiles = files.filter(file => isFileModifiable(file.filePath, metadata.donttouch_files).allowed);
             const rawResults = await this.writeFilesBulk(instanceId, filteredFiles);
             const results = rawResults.results;
 
             // Add files that were not written to results
-            const wereDontTouchFiles = files.filter(file => donttouchFiles.has(file.filePath));
+            const wereDontTouchFiles = files.filter(file => !isFileModifiable(file.filePath, metadata.donttouch_files).allowed);
             wereDontTouchFiles.forEach(file => {
                 results.push({
                     file: file.filePath,
@@ -1741,6 +1807,10 @@ export class SandboxSdkClient extends BaseSandboxService {
             // Get project metadata
             const metadata = await this.getInstanceMetadata(instanceId);
             const projectName = metadata?.projectName || instanceId;
+            const scriptName = projectName;
+            if (!/^[a-z0-9][a-z0-9-_]{1,62}$/.test(scriptName)) {
+                throw new Error(`Invalid project name for Worker script: ${scriptName}`);
+            }
             
             // Get credentials from environment (secure - no exposure to external processes)
             const accountId = env.CLOUDFLARE_ACCOUNT_ID;
@@ -1779,7 +1849,13 @@ export class SandboxSdkClient extends BaseSandboxService {
             
             const config = parseWranglerConfig(wranglerConfigContent);
             
-            this.logger.info('Worker configuration', { scriptName: config.name });
+            if (config.name !== scriptName) {
+                this.logger.warn('Wrangler config name does not match project name; overriding', {
+                    configName: config.name,
+                    projectName: scriptName,
+                });
+            }
+            this.logger.info('Worker configuration', { scriptName });
             this.logger.info('Worker compatibility', { compatibilityDate: config.compatibility_date });
             
             // Step 3: Read worker script from dist
@@ -1859,7 +1935,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             // Step 5: Override config for dispatch deployment
             const dispatchConfig = {
                 ...config,
-                name: config.name
+                name: scriptName
             };
         
             

@@ -1,4 +1,5 @@
-import { TemplateDetails, TemplateFile } from "./sandboxTypes";
+import { applyEdits, modify } from 'jsonc-parser';
+import { TemplateDetails, TemplateFile } from './sandboxTypes';
 
 export function getTemplateImportantFiles(templateDetails: TemplateDetails, filterRedacted: boolean = true): TemplateFile[] {
     const { importantFiles, allFiles, redactedFiles } = templateDetails;
@@ -31,14 +32,47 @@ export function getTemplateFiles(templateDetails: TemplateDetails): TemplateFile
     }));
 }
 
-export function isFileModifiable(filePath: string, dontTouchFiles: string[]): { allowed: boolean; reason?: string } {
-    const normalized = filePath.replace(/^\/+/, '');
+export function normalizeFilePath(filePath: string): string {
+    const path = filePath.replace(/\\/g, '/').replace(/^[A-Za-z]:\/?/, '');
+    const segments: string[] = [];
+
+    for (const segment of path.split('/')) {
+        if (!segment || segment === '.') continue;
+        if (segment === '..') {
+            segments.pop();
+        } else {
+            segments.push(segment);
+        }
+    }
+
+    return segments.join('/');
+}
+
+export function isFileModifiable(filePath: string, dontTouchFiles: Iterable<string>): { allowed: boolean; reason?: string } {
+    const normalized = normalizeFilePath(filePath);
 
     for (const pattern of dontTouchFiles) {
-        if (normalized === pattern || normalized.startsWith(pattern)) {
-            return { allowed: false, reason: `File is protected: ${pattern}` };
+        const normalizedPattern = normalizeFilePath(pattern);
+        if (!normalizedPattern) continue;
+        if (
+            normalized === normalizedPattern ||
+            normalized.startsWith(`${normalizedPattern}/`) ||
+            normalized.startsWith(normalizedPattern)
+        ) {
+            return { allowed: false, reason: `File is protected: ${normalizedPattern}` };
         }
     }
 
     return { allowed: true };
+}
+
+export function setJsoncTopLevelName(content: string, name: string): string {
+    const edits = modify(content, ['name'], name, {
+        formattingOptions: {
+            tabSize: 2,
+            insertSpaces: true,
+            eol: '\n',
+        },
+    });
+    return applyEdits(content, edits);
 }

@@ -6,7 +6,7 @@ import { FileProcessing } from '../../domain/pure/FileProcessing';
 import { BaseProjectState, FileState } from 'worker/agents/core/state';
 import { TemplateDetails } from '../../../services/sandbox/sandboxTypes';
 import { GitVersionControl } from 'worker/agents/git';
-import { isFileModifiable } from '../../../services/sandbox/utils';
+import { isFileModifiable, normalizeFilePath } from '../../../services/sandbox/utils';
 
 /**
  * Manages file operations for code generation
@@ -106,14 +106,13 @@ export class FileManager implements IFileManager {
         const fileStates: FileState[] = [];
 
         for (const rawFile of files) {
-            // Normalize paths: think agent tool calls report absolute-style paths
-            // ("/package.json"), while templates use relative paths
-            // ("package.json"). The mismatch produces a phantom empty-named
-            // folder in the file tree UI. Strip the leading slash so all
-            // entries in generatedFilesMap share the same convention.
-            const file = rawFile.filePath?.startsWith('/')
-                ? { ...rawFile, filePath: rawFile.filePath.replace(/^\/+/, '') }
-                : rawFile;
+            // Normalize paths so generatedFilesMap shares the template convention.
+            const normalizedPath = normalizeFilePath(rawFile.filePath);
+            if (!normalizedPath) {
+                console.warn('[FileManager] Skipping file with empty path');
+                continue;
+            }
+            const file = { ...rawFile, filePath: normalizedPath };
             if (!isFileModifiable(file.filePath, dontTouchFiles).allowed && !overwrite) {
                 console.warn(`[FileManager] Skipping protected file ${file.filePath}`);
                 continue;

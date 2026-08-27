@@ -15,7 +15,7 @@ import { UserConversationProcessor, RenderToolCall } from '../../operations/User
 import { FileRegenerationOperation } from '../../operations/FileRegeneration';
 // Database schema imports removed - using zero-storage OAuth flow
 import { BaseSandboxService } from '../../../services/sandbox/BaseSandboxService';
-import { getTemplateImportantFiles } from '../../../services/sandbox/utils';
+import { getTemplateImportantFiles, isFileModifiable } from '../../../services/sandbox/utils';
 import { createScratchTemplateDetails } from '../../utils/templates';
 import { WebSocketMessageData, WebSocketMessageType } from '../../../api/websocketTypes';
 import { AgentActionKey, InferenceContext, InferenceRuntimeOverrides, ModelConfig } from '../../inferutils/config.types';
@@ -776,6 +776,12 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
         try {
             const valid = /^[a-z0-9-_]{3,50}$/.test(newName);
             if (!valid) return false;
+            const appService = new AppService(this.env);
+            const ownership = await appService.getAppOwnershipByDeploymentId(newName);
+            if (ownership && ownership.id !== this.getAgentId()) {
+                this.logger.warn('Project name is already used by another app', { projectName: newName });
+                return false;
+            }
             const updatedBlueprint = { ...this.state.blueprint, projectName: newName };
             this.setState({
                 ...this.state,
@@ -790,7 +796,6 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
                 }
             }
             try {
-                const appService = new AppService(this.env);
                 const dbOk = await appService.updateApp(this.getAgentId(), { title: newName });
                 ok = ok && dbOk;
             } catch (error) {
@@ -999,7 +1004,7 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
 
     async regenerateFileByPath(path: string, issues: string[]): Promise<{ path: string; diff: string }> {
         const templateDetails = this.getTemplateDetails();
-        if (templateDetails && templateDetails.dontTouchFiles && templateDetails.dontTouchFiles.includes(path)) {
+        if (templateDetails && !isFileModifiable(path, templateDetails.dontTouchFiles).allowed) {
             return {
                 path,
                 diff: '<WRITE PROTECTED - TEMPLATE FILE, CANNOT MODIFY - SKIPPED - NO CHANGES MADE>'
@@ -1059,9 +1064,8 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
         // Enforce template donttouch constraints
         const templateDetails = this.getTemplateDetails();
         if (templateDetails && templateDetails.dontTouchFiles) {
-            const dontTouchFiles = new Set<string>(templateDetails.dontTouchFiles);
             files = files.filter(file => {
-                if (dontTouchFiles.has(file.path)) {
+                if (!isFileModifiable(file.path, templateDetails.dontTouchFiles).allowed) {
                     this.logger.info('Skipping dont-touch file', { filePath: file.path });
                     skippedFiles.push({ path: file.path, purpose: `WRITE-PROTECTED FILE, CANNOT MODIFY`, diff: "<WRITE PROTECTED - TEMPLATE FILE, CANNOT MODIFY - SKIPPED - NO CHANGES MADE>" });
                     return false;
