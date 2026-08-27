@@ -47,6 +47,15 @@ import { getPreviewDomain, resolvePreviewUrl } from '../../utils/urls';
 import { isDev } from 'worker/utils/envs'
 import { FileTreeBuilder } from './fileTreeBuilder';
 import { DeploymentTarget } from 'worker/agents/core/types';
+import {
+    AllocationStrategy,
+    assertSafeInstanceId,
+    getInstanceDirectory,
+    resolveInstancePath,
+    resolveSandboxContainerId,
+    shellQuote,
+    WORKSPACE_ROOT,
+} from './sandboxIsolation';
 // Export the Sandbox class in your Worker
 export { Sandbox as UserAppSandboxService } from "@cloudflare/sandbox";
 
@@ -78,41 +87,18 @@ export interface StreamEvent {
     timestamp: Date;
 }
 
-export enum AllocationStrategy {
-    MANY_TO_ONE = 'many_to_one',
-    ONE_TO_ONE = 'one_to_one',
-}
-  
-function getAutoAllocatedSandbox(sessionId: string): string {
-    // Distribute sessions across available containers using consistent hashing
-    // Convert session ID to hash for deterministic assignment
-    let hash = 0;
-    for (let i = 0; i < sessionId.length; i++) {
-      const char = sessionId.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash; // Convert to 32-bit integer
-    }
-    
-    hash = Math.abs(hash);
-
-    const max_instances = env.MAX_SANDBOX_INSTANCES ? Number(env.MAX_SANDBOX_INSTANCES) : 10;
-    const containerIndex = hash % max_instances;
-    const containerId = `container-pool-${containerIndex}`;
-    
-    console.log(`Session mapped to container`, { sessionId, containerId, hash, containerIndex });
-    return containerId;
-}
-
 export class SandboxSdkClient extends BaseSandboxService {
     private sandbox: SandboxType;
     private metadataCache = new Map<string, InstanceMetadata>();
     private sessionCache = new Map<string, ExecutionSession>();
 
-    constructor(sandboxId: string, agentId: string) {
-        if (env.ALLOCATION_STRATEGY === AllocationStrategy.MANY_TO_ONE) {
-            sandboxId = getAutoAllocatedSandbox(sandboxId);
-        }
-        super(sandboxId);
+    constructor(sandboxId: string, agentId: string, userId: string) {
+        super(resolveSandboxContainerId({
+            sessionId: sandboxId,
+            userId,
+            allocationStrategy: env.ALLOCATION_STRATEGY,
+            maxSandboxInstances: env.MAX_SANDBOX_INSTANCES,
+        }));
         this.sandbox = this.getSandbox();
         
         this.logger = createObjectLogger(this, 'SandboxSdkClient');
@@ -194,7 +180,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             if (instanceId === 'sandbox-default') {
                 cwd = '/workspace';
             } else {
-                cwd = cwd || `/workspace/${instanceId}`;
+                cwd = cwd || getInstanceDirectory(instanceId);
             }
             const session = await this.getOrCreateSession(instanceId, cwd);
             this.sessionCache.set(instanceId, session);
@@ -288,8 +274,9 @@ export class SandboxSdkClient extends BaseSandboxService {
             
             const base64 = base64Chunks.join('');
             
+            const quotedPath = shellQuote(filePath);
             scriptLines.push(
-                `mkdir -p "$(dirname "${filePath}")" && echo '${base64}' | base64 -d > "${filePath}" && echo "OK:${filePath}" || echo "FAIL:${filePath}"`
+                `mkdir -p "$(dirname ${quotedPath})" && echo '${base64}' | base64 -d > ${quotedPath} && echo ${shellQuote(`OK:${filePath}`)} || echo ${shellQuote(`FAIL:${filePath}`)}`
             );
         }
 
@@ -351,19 +338,33 @@ export class SandboxSdkClient extends BaseSandboxService {
     async writeFilesBulk(instanceId: string, files: TemplateFile[]): Promise<WriteFilesResponse> {
         try {
             const session = await this.getInstanceSession(instanceId);
-            // Use batch script for efficient writing (3 requests for any number of files)
-            const filesToWrite = files.map(file => ({
-                filePath: `/workspace/${instanceId}/${file.filePath}`,
-                fileContents: file.fileContents
-            }));
-            
-            const writeResults = await this.writeFilesViaScript(filesToWrite, session);
-            
-            // Map results back to original format
+            const instanceDirectory = getInstanceDirectory(instanceId);
+
+            // Paths that would leave the instance directory are rejected, never written
             const results: WriteFilesResponse['results'] = [];
+            const filesToWrite: TemplateFile[] = [];
+            for (const file of files) {
+                try {
+                    filesToWrite.push({
+                        filePath: resolveInstancePath(instanceId, file.filePath),
+                        fileContents: file.fileContents
+                    });
+                } catch (error) {
+                    this.logger.warn('Rejected file path outside instance directory', { instanceId, filePath: file.filePath });
+                    results.push({
+                        file: file.filePath,
+                        success: false,
+                        error: error instanceof Error ? error.message : 'Invalid file path'
+                    });
+                }
+            }
+
+            const writeResults = await this.writeFilesViaScript(filesToWrite, session);
+
+            // Map results back to original format
             for (const writeResult of writeResults) {
                 results.push({
-                    file: writeResult.file.replace(`/workspace/${instanceId}/`, ''),
+                    file: writeResult.file.replace(`${instanceDirectory}/`, ''),
                     success: writeResult.success,
                     error: writeResult.error
                 });
@@ -402,7 +403,7 @@ export class SandboxSdkClient extends BaseSandboxService {
     }
 
     private getInstanceMetadataFile(instanceId: string): string {
-        return `/workspace/${instanceId}-metadata.json`;
+        return `${WORKSPACE_ROOT}/${assertSafeInstanceId(instanceId)}-metadata.json`;
     }
 
     private async getInstanceMetadata(instanceId: string): Promise<InstanceMetadata> {
@@ -631,7 +632,7 @@ export class SandboxSdkClient extends BaseSandboxService {
         try {
             // Use session-based process management
             // Note: Environment variables should already be set via setLocalEnvVars
-            const session = await this.getOrCreateSession(`${instanceId}-dev`, `/workspace/${instanceId}`);
+            const session = await this.getOrCreateSession(`${instanceId}-dev`, getInstanceDirectory(instanceId));
             
             // Start process with env vars inline for those not in .dev.vars
             const process = await session.startProcess(
@@ -667,7 +668,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             const session = await this.getInstanceSession(instanceId);
             
             // Read wrangler.jsonc file using absolute path
-            const wranglerFile = await session.readFile(`/workspace/${instanceId}/wrangler.jsonc`);
+            const wranglerFile = await session.readFile(resolveInstancePath(instanceId, 'wrangler.jsonc'));
             if (!wranglerFile.success) {
                 this.logger.info(`No wrangler.jsonc found for ${instanceId}, skipping resource provisioning`);
                 return {
@@ -752,7 +753,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             let wranglerUpdated = false;
             if (Object.keys(replacements).length > 0) {
                 const updatedContent = templateParser.replacePlaceholders(wranglerFile.content, replacements);
-                const writeResult = await session.writeFile(`/workspace/${instanceId}/wrangler.jsonc`, updatedContent);
+                const writeResult = await session.writeFile(resolveInstancePath(instanceId, 'wrangler.jsonc'), updatedContent);
                 
                 if (writeResult.success) {
                     wranglerUpdated = true;
@@ -796,7 +797,7 @@ export class SandboxSdkClient extends BaseSandboxService {
     */
     private async startCloudflaredTunnel(instanceId: string, port: number): Promise<string> {
         try {
-            const session = await this.getOrCreateSession(`${instanceId}-tunnel`, `/workspace/${instanceId}`);
+            const session = await this.getOrCreateSession(`${instanceId}-tunnel`, getInstanceDirectory(instanceId));
             const process = await session.startProcess(
                 `cloudflared tunnel --url http://localhost:${port}`
             );
@@ -883,10 +884,13 @@ export class SandboxSdkClient extends BaseSandboxService {
             const envVarsContent = Object.entries(localEnvVars)
                 .map(([key, value]) => `${key}=${value}`)
                 .join('\n');
-            const result = await session.writeFile(`/workspace/${instanceId}/.dev.vars`, envVarsContent);
+            const devVarsPath = resolveInstancePath(instanceId, '.dev.vars');
+            const result = await session.writeFile(devVarsPath, envVarsContent);
             if (!result.success) {
                 throw new Error('Failed to write .dev.vars file');
             }
+            // Credentials are readable by the dev process only
+            await session.exec(`chmod 600 ${shellQuote(devVarsPath)}`);
             this.logger.info('Environment variables written to .dev.vars', { instanceId, varCount: Object.keys(localEnvVars).length });
         } catch (error) {
             this.logger.error(`Error setting local environment variables: ${error}`);
@@ -914,7 +918,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             // Store wrangler.jsonc configuration in KV after resource provisioning
             try {
                 const session = await this.getInstanceSession(instanceId);
-                const wranglerConfigFile = await session.readFile(`/workspace/${instanceId}/wrangler.jsonc`);
+                const wranglerConfigFile = await session.readFile(resolveInstancePath(instanceId, 'wrangler.jsonc'));
                 if (wranglerConfigFile.success) {
                     await env.VibecoderStore.put(this.getWranglerKVKey(instanceId), wranglerConfigFile.content);
                     this.logger.info('Wrangler configuration stored in KV', { instanceId });
@@ -990,7 +994,7 @@ export class SandboxSdkClient extends BaseSandboxService {
                 this.logger.info('Environment variables will be configured via session', { envVars: Object.keys(envVars) });
             }
             let instanceId: string;
-            if (env.ALLOCATION_STRATEGY === 'one_to_one') {
+            if (env.ALLOCATION_STRATEGY === AllocationStrategy.ONE_TO_ONE) {
                 // Multiple instances shouldn't exist in the same sandbox
 
                 // If there are already instances running in sandbox, log them
@@ -1030,7 +1034,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             const redactedFiles = redactedFile ? JSON.parse(redactedFile.fileContents) : [];
 
             // Create directory for instance
-            await this.sandbox.exec(`mkdir -p /workspace/${instanceId}`);
+            await this.sandbox.exec(`mkdir -p ${shellQuote(getInstanceDirectory(instanceId))}`);
 
             // Write files in bulk to sandbox
             const rawResults = await this.writeFilesBulk(instanceId, files);
@@ -1213,7 +1217,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             }
             
             // Clean up files
-            await this.safeSandboxExec(`rm -rf ${instanceId}`);
+            await this.safeSandboxExec(`rm -rf ${shellQuote(getInstanceDirectory(instanceId))}`);
 
             // Invalidate session cache
             this.invalidateSessionCache(instanceId);
@@ -1329,7 +1333,7 @@ export class SandboxSdkClient extends BaseSandboxService {
 
             const readPromises = filePaths.map(async (filePath: string) => {
                 try {
-                    const result = await session.readFile(`/workspace/${templateOrInstanceId}/${filePath}`);
+                    const result = await session.readFile(resolveInstancePath(templateOrInstanceId, filePath));
                     return {
                         result,
                         filePath
@@ -1785,7 +1789,7 @@ export class SandboxSdkClient extends BaseSandboxService {
             // Step 3: Read worker script from dist
             this.logger.info('Reading worker script');
             const session = await this.getInstanceSession(instanceId);
-            const workerFile = await session.readFile(`/workspace/${instanceId}/dist/index.js`);
+            const workerFile = await session.readFile(resolveInstancePath(instanceId, 'dist/index.js'));
             if (!workerFile.success) {
                 throw new Error(`Worker script not found at /${instanceId}/dist/index.js. Please build the project first.`);
             }

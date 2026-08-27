@@ -61,13 +61,15 @@ export class DeploymentManager extends BaseAgentService<BaseProjectState> implem
     public getClient(): BaseSandboxService {
         if (!this.cachedSandboxClient) {
             const logger = this.getLog();
+            const userId = this.getState().metadata.userId;
             logger.info('Creating sandbox service client', { 
                 sessionId: this.getSessionId(), 
                 agentId: this.getAgentId() 
             });
             this.cachedSandboxClient = getSandboxService(
                 this.getSessionId(), 
-                this.getAgentId()
+                this.getAgentId(),
+                userId
             );
         }
         return this.cachedSandboxClient;

@@ -440,6 +440,10 @@ The deployment system follows this priority order:
 
 Example: If `MAX_SANDBOX_INSTANCES` is set both as an environment variable (`export MAX_SANDBOX_INSTANCES=5`) and in wrangler.jsonc (`"MAX_SANDBOX_INSTANCES": "2"`), the environment variable value (`5`) will be used.
 
+#### Sandbox Allocation
+
+With `ALLOCATION_STRATEGY=many_to_one`, sessions are pooled onto shared sandbox containers so that containers can be reused. Pooling is scoped per user: a user's sessions are spread over up to `MAX_SANDBOX_INSTANCES` containers of their own, and containers are never shared between users, because every app directory in a container holds that app's source and its `.dev.vars` credentials. Size the `max_instances` container limit for the number of concurrently active users, not for `MAX_SANDBOX_INSTANCES` alone. With `ALLOCATION_STRATEGY=one_to_one`, every session gets its own container.
+
 ---
 
 ## 🔒 Security & Privacy
