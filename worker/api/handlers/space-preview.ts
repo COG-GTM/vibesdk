@@ -10,6 +10,7 @@ import { RateLimitService } from '../../services/rate-limit/rateLimits';
 import { getGlobalConfigurableSettings } from '../../config';
 import { RateLimitExceededError } from 'shared/types/errors';
 import { JWTUtils } from '../../utils/jwtUtils';
+import { applyPreviewIsolationHeaders, stripPlatformCookies } from '../../utils/previewIsolation';
 
 const SPACE_PREVIEW_ROUTE_PATTERN = /^\/space\/([^/]+)\/preview\/([^/]+)(?:\/.*)?$/;
 
@@ -43,24 +44,30 @@ async function forwardToSpacePreview(
 ): Promise<Response> {
 	const namespace = getSpaceNamespace(env);
 	if (!namespace) {
-		return new Response('Preview unavailable', { status: 404 });
+		return applyPreviewIsolationHeaders(
+			env,
+			new Response('Preview unavailable', { status: 404 }),
+		);
 	}
 	// Strip `?t=` so the generated app never sees the token.
 	const forwardedUrl = new URL(request.url);
 	forwardedUrl.searchParams.delete('t');
-	const forwardedRequest = new Request(forwardedUrl.toString(), request);
+	const forwardedRequest = stripPlatformCookies(new Request(forwardedUrl.toString(), request));
 	const stub = namespace.get(namespace.idFromName(spaceName));
 	try {
-		return await stub.fetch(forwardedRequest);
+		return applyPreviewIsolationHeaders(env, await stub.fetch(forwardedRequest));
 	} catch (e) {
 		// A SpaceDO failure (e.g. no deployment yet, or a build error in the
 		// generated app) must not escape as an unhandled exception — that
 		// surfaces in dev as a miniflare "Unexpected end of JSON input" flood.
 		// Return a graceful 503 the preview iframe can display instead.
 		const message = e instanceof Error ? e.message : String(e);
-		return new Response(
-			`Preview not ready: ${message}. Deploy the app, then reload.`,
-			{ status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+		return applyPreviewIsolationHeaders(
+			env,
+			new Response(
+				`Preview not ready: ${message}. Deploy the app, then reload.`,
+				{ status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+			),
 		);
 	}
 }
