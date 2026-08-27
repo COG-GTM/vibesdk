@@ -8,6 +8,10 @@
  *
  * Single session design - one active vault session per user at a time.
  * DB dump = useless encrypted blobs. Server memory = needs client SK.
+ *
+ * Unlock is proven server-side: the supplied key material must decrypt the
+ * verification blob written at setup time, and the resulting session is bound
+ * to the WebSocket that authenticated it.
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -23,6 +27,11 @@ import {
 	SESSION_TIMEOUT_MS,
 	CLEANUP_INTERVAL_MS,
 	STORAGE_LIMITS,
+	VERIFICATION_PLAINTEXT,
+	SESSION_KEY_LENGTH,
+	AES_GCM_NONCE_LENGTH,
+	MAX_FAILED_UNLOCK_ATTEMPTS,
+	UNLOCK_LOCKOUT_MS,
 } from './vault-types';
 import { PendingWsTicket, TicketConsumptionResult } from '../../types/auth-types';
 import { WsTicketManager } from '../../utils/wsTicketManager';
@@ -33,10 +42,16 @@ interface VaultSession {
 	sk: Uint8Array;
 	createdAt: number;
 	lastAccessedAt: number;
+	/** Connection that proved knowledge of the vault key; only it may use or clear the session */
+	ownerWs: WebSocket;
 }
 
 export class UserSecretsStore extends DurableObject<Env> {
 	private session: VaultSession | null = null;
+
+	/** Failed unlock throttling state (in-memory, per DO instance) */
+	private failedUnlockAttempts = 0;
+	private unlockLockedUntil = 0;
 	
 	/** Ticket manager for WebSocket authentication */
 	private ticketManager = new WsTicketManager();
@@ -64,7 +79,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 			const data = JSON.parse(message as string);
 			switch (data.type) {
 				case 'vault_session_init':
-					this.handleSessionInit(ws, data);
+					await this.handleSessionInit(ws, data);
 					break;
 				case 'vault_session_close':
 					this.handleSessionClose(ws);
@@ -92,35 +107,122 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	}
 
-	async webSocketClose(_ws: WebSocket): Promise<void> {
-		this.clearSession();
+	async webSocketClose(ws: WebSocket): Promise<void> {
+		this.clearSessionForWs(ws);
 	}
 
 	async webSocketError(ws: WebSocket): Promise<void> {
-		this.clearSession();
+		this.clearSessionForWs(ws);
 		ws.close(1011, 'WebSocket error');
 	}
 
-	private handleSessionInit(
+	/**
+	 * Installs a vault session only after the supplied key material is proven to
+	 * decrypt the stored verification blob. Failed attempts are throttled.
+	 */
+	private async handleSessionInit(
 		ws: WebSocket,
 		data: { encryptedVMK: string; nonce: string; sessionKey: string }
-	): void {
-		this.clearSession();
-
+	): Promise<void> {
 		const now = Date.now();
+		if (now < this.unlockLockedUntil) {
+			this.sendWs(ws, {
+				type: 'vault_ws_error',
+				error: 'Too many failed unlock attempts',
+				errorType: 'unlock_throttled',
+			});
+			return;
+		}
+
+		const config = this.getVaultConfig();
+		if (!config) {
+			this.sendWs(ws, {
+				type: 'vault_ws_error',
+				error: 'Vault is not set up',
+				errorType: 'vault_not_setup',
+			});
+			return;
+		}
+
+		let encryptedVMK: ArrayBuffer;
+		let nonce: ArrayBuffer;
+		let sk: Uint8Array;
+		try {
+			encryptedVMK = this.base64ToArrayBuffer(data.encryptedVMK);
+			nonce = this.base64ToArrayBuffer(data.nonce);
+			sk = this.base64ToUint8Array(data.sessionKey);
+		} catch {
+			this.rejectUnlock(ws, 'Invalid session material');
+			return;
+		}
+
+		if (
+			sk.length !== SESSION_KEY_LENGTH ||
+			nonce.byteLength !== AES_GCM_NONCE_LENGTH ||
+			encryptedVMK.byteLength === 0
+		) {
+			sk.fill(0);
+			this.rejectUnlock(ws, 'Invalid session material');
+			return;
+		}
+
+		const verified = await this.verifySessionMaterial(encryptedVMK, nonce, sk, config);
+		if (!verified) {
+			sk.fill(0);
+			this.rejectUnlock(ws, 'Vault unlock verification failed');
+			return;
+		}
+
+		this.clearSession();
+		this.failedUnlockAttempts = 0;
+		this.unlockLockedUntil = 0;
+
 		this.session = {
-			encryptedVMK: this.base64ToArrayBuffer(data.encryptedVMK),
-			nonce: this.base64ToArrayBuffer(data.nonce),
-			sk: this.base64ToUint8Array(data.sessionKey),
+			encryptedVMK,
+			nonce,
+			sk,
 			createdAt: now,
 			lastAccessedAt: now,
+			ownerWs: ws,
 		};
 
 		this.sendWs(ws, { type: 'vault_session_ready' });
 	}
 
+	/**
+	 * Decrypts the VMK with the supplied session key and checks it against the
+	 * verification blob stored at setup time.
+	 */
+	private async verifySessionMaterial(
+		encryptedVMK: ArrayBuffer,
+		nonce: ArrayBuffer,
+		sk: Uint8Array,
+		config: VaultConfig
+	): Promise<boolean> {
+		try {
+			const vmk = await this.decryptVMK(new Uint8Array(encryptedVMK), new Uint8Array(nonce), sk);
+			const plaintext = await this.decryptSecretValue(
+				config.verificationBlob,
+				config.verificationNonce,
+				vmk
+			);
+			return plaintext === VERIFICATION_PLAINTEXT;
+		} catch {
+			return false;
+		}
+	}
+
+	private rejectUnlock(ws: WebSocket, error: string): void {
+		this.failedUnlockAttempts++;
+		if (this.failedUnlockAttempts >= MAX_FAILED_UNLOCK_ATTEMPTS) {
+			this.unlockLockedUntil = Date.now() + UNLOCK_LOCKOUT_MS;
+			this.failedUnlockAttempts = 0;
+		}
+		this.sendWs(ws, { type: 'vault_ws_error', error, errorType: 'unlock_failed' });
+	}
+
 	private handleSessionClose(ws: WebSocket): void {
-		this.clearSession();
+		this.clearSessionForWs(ws);
 		this.sendWs(ws, { type: 'vault_session_closed' });
 	}
 
@@ -138,7 +240,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_stored',
@@ -201,7 +303,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleListSecrets(ws: WebSocket, data: { requestId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secrets_list',
@@ -242,7 +344,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleGetSecret(ws: WebSocket, data: { requestId: string; secretId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_value',
@@ -292,7 +394,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleDeleteSecret(ws: WebSocket, data: { requestId: string; secretId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_deleted',
@@ -334,7 +436,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_updated',
@@ -408,10 +510,13 @@ export class UserSecretsStore extends DurableObject<Env> {
 	 * Validates session exists and is not expired.
 	 * Returns error response if invalid, or updates lastAccessedAt and returns valid.
 	 */
-	private validateAndRefreshSession():
+	private validateAndRefreshSession(ws: WebSocket):
 		| { valid: true }
 		| { valid: false; error: string; errorType: 'vault_locked' | 'session_expired' } {
 		if (!this.session) {
+			return { valid: false, error: 'Vault is locked', errorType: 'vault_locked' };
+		}
+		if (this.session.ownerWs !== ws) {
 			return { valid: false, error: 'Vault is locked', errorType: 'vault_locked' };
 		}
 		if (Date.now() - this.session.lastAccessedAt > SESSION_TIMEOUT_MS) {
@@ -456,6 +561,13 @@ export class UserSecretsStore extends DurableObject<Env> {
 			binary += String.fromCharCode(arr[i]);
 		}
 		return btoa(binary);
+	}
+
+	/** Clears the session only if it belongs to the given connection */
+	private clearSessionForWs(ws: WebSocket): void {
+		if (this.session?.ownerWs === ws) {
+			this.clearSession();
+		}
 	}
 
 	private clearSession(): void {

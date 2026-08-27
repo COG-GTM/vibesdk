@@ -97,6 +97,17 @@ export const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 // Cleanup interval (1 hour)
 export const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
+// Plaintext encrypted under the VMK at setup time, decrypted to prove key knowledge
+export const VERIFICATION_PLAINTEXT = 'vault-v1';
+
+// Session key and AES-GCM nonce sizes (bytes)
+export const SESSION_KEY_LENGTH = 32;
+export const AES_GCM_NONCE_LENGTH = 12;
+
+// Failed unlock throttling
+export const MAX_FAILED_UNLOCK_ATTEMPTS = 5;
+export const UNLOCK_LOCKOUT_MS = 5 * 60 * 1000;
+
 // Storage limits
 export const STORAGE_LIMITS = {
 	MAX_SECRET_VALUE_SIZE: 50 * 1024,    // 50 KB
