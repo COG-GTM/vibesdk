@@ -18,10 +18,16 @@ function isIpLiteral(hostname: string): boolean {
 	return IPV4_PATTERN.test(hostname) || hostname.includes(':');
 }
 
-function isSuffixMatch(hostname: string, domain: string): boolean {
+/**
+ * Preview hosts are always subdomains of the deployment's domains
+ * (`<port>-<instance>.<preview domain>`, `b-<agent>-<token>.<preview domain>`).
+ * The apex domain itself is the platform origin and is only reachable through
+ * an exact agent preview prefix, so it is deliberately not matched here.
+ */
+function isSubdomainOf(hostname: string, domain: string): boolean {
 	const bare = domain.split(':')[0].toLowerCase();
 	if (!bare) return false;
-	return hostname === bare || hostname.endsWith(`.${bare}`);
+	return hostname.endsWith(`.${bare}`);
 }
 
 /**
@@ -98,11 +104,11 @@ export function validateScreenshotTarget(
 	const allowedDomains = [getPreviewDomain(env), env.CUSTOM_DOMAIN].filter(
 		(domain): domain is string => typeof domain === 'string' && domain.trim() !== '',
 	);
-	if (allowedDomains.some((domain) => isSuffixMatch(hostname, domain))) {
+	if (allowedDomains.some((domain) => isSubdomainOf(hostname, domain))) {
 		return { allowed: true };
 	}
 
-	if (devMode && isSuffixMatch(hostname, TUNNEL_DOMAIN)) {
+	if (devMode && isSubdomainOf(hostname, TUNNEL_DOMAIN)) {
 		return { allowed: true };
 	}
 
