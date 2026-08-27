@@ -1,7 +1,6 @@
 import { CsrfService } from '../services/csrf/CsrfService';
 import { SPACE_PREVIEW_COOKIE_NAME } from './spacePreviewToken';
 import { getPreviewDomain, getProtocolForHost, isSeparatePreviewDomain } from './urls';
-import { parseCookies } from './authUtils';
 
 /**
  * Preview responses carry HTML/JS authored by the generated app (i.e. by the
@@ -114,13 +113,16 @@ export function applyPreviewIsolationHeaders(env: Env, response: Response): Resp
 
 /**
  * Value for the `Cookie` header forwarded to a preview, with every platform
- * cookie removed. Returns `null` when nothing is left to forward.
+ * cookie removed. Pairs are forwarded verbatim (values may legitimately contain
+ * `=`, so they are never re-encoded). Returns `null` when nothing is left.
  */
 export function filterPlatformCookies(cookieHeader: string): string | null {
-	const cookies = parseCookies(cookieHeader);
-	const forwarded = Object.entries(cookies)
-		.filter(([name]) => !PLATFORM_COOKIE_NAMES.includes(name as (typeof PLATFORM_COOKIE_NAMES)[number]))
-		.map(([name, value]) => `${name}=${encodeURIComponent(value)}`);
+	const platformNames: readonly string[] = PLATFORM_COOKIE_NAMES;
+	const forwarded = cookieHeader
+		.split(';')
+		.map((pair) => pair.trim())
+		.filter((pair) => pair !== '')
+		.filter((pair) => !platformNames.includes(pair.slice(0, pair.indexOf('=')).trim()));
 	return forwarded.length > 0 ? forwarded.join('; ') : null;
 }
 

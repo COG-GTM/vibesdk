@@ -96,6 +96,10 @@ describe('filterPlatformCookies', () => {
 		expect(filtered).toBe('app_cookie=hello%20world');
 	});
 
+	it('forwards app cookie values verbatim, including padded base64', () => {
+		expect(filterPlatformCookies('accessToken=a; app_state=eyJhIjoxfQ==')).toBe('app_state=eyJhIjoxfQ==');
+	});
+
 	it('returns null when no cookies remain', () => {
 		expect(
 			filterPlatformCookies(
