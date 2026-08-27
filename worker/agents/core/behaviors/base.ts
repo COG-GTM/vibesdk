@@ -30,6 +30,7 @@ import { ImageAttachment, type ProcessedImageAttachment } from '../../../types/i
 import { OperationOptions } from '../../operations/common';
 import { ImageType, uploadImage, detectBlankScreenshot } from 'worker/utils/images';
 import { ScreenshotSecurity } from 'worker/utils/screenshot-security';
+import { validateScreenshotTarget } from 'worker/utils/screenshot-target';
 import { DeepDebugResult } from '../types';
 import { updatePackageJson } from '../../utils/packageSyncer';
 import { ICodingAgent } from '../../services/interfaces/ICodingAgent';
@@ -1771,6 +1772,18 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
     }
 
     /**
+     * Preview URLs owned by this agent, used as the allowlist for screenshot targets.
+     */
+    private async getScreenshotPreviewUrls(): Promise<string[]> {
+        try {
+            return [await this.getBrowserPreviewURL()];
+        } catch (error) {
+            this.logger.warn('Could not resolve agent preview URL for screenshot validation', error);
+            return [];
+        }
+    }
+
+    /**
      * Capture screenshot of the given URL using Cloudflare Browser Rendering REST API.
      * Includes retry logic with blank screenshot detection.
      */
@@ -1790,6 +1803,18 @@ export abstract class BaseCodingBehavior<TState extends BaseProjectState>
 
         if (!url) {
             const error = 'URL is required for screenshot capture';
+            this.broadcast(WebSocketMessageResponses.SCREENSHOT_CAPTURE_ERROR, {
+                error,
+                url,
+                viewport
+            });
+            throw new Error(error);
+        }
+
+        const validation = validateScreenshotTarget(url, this.env, await this.getScreenshotPreviewUrls());
+        if (!validation.allowed) {
+            const error = validation.reason ?? 'Screenshot target is not allowed';
+            this.logger.warn('Rejected screenshot capture for disallowed target', { url, reason: error });
             this.broadcast(WebSocketMessageResponses.SCREENSHOT_CAPTURE_ERROR, {
                 error,
                 url,
