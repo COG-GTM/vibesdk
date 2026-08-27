@@ -48,8 +48,10 @@ export function normalizeFilePath(filePath: string): string {
     return segments.join('/');
 }
 
-export function isFileModifiable(filePath: string, dontTouchFiles: Iterable<string>): { allowed: boolean; reason?: string } {
+export function isFileModifiable(filePath: string, dontTouchFiles: Iterable<string> | undefined | null): { allowed: boolean; reason?: string } {
     const normalized = normalizeFilePath(filePath);
+
+    if (!dontTouchFiles) return { allowed: true };
 
     for (const pattern of dontTouchFiles) {
         const normalizedPattern = normalizeFilePath(pattern);

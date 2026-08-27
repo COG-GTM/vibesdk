@@ -41,6 +41,11 @@ describe('isFileModifiable', () => {
 			isFileModifiable('src/config.ts', ['wrangler.jsonc']).allowed,
 		).toBe(true);
 	});
+
+	it('allows files when protected paths are unavailable', () => {
+		expect(isFileModifiable('src/config.ts', undefined).allowed).toBe(true);
+		expect(isFileModifiable('src/config.ts', null).allowed).toBe(true);
+	});
 });
 
 describe('setJsoncTopLevelName', () => {

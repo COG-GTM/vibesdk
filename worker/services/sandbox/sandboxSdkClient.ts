@@ -1,4 +1,5 @@
 import { getSandbox, Sandbox, parseSSEStream, LogEvent, ExecResult } from '@cloudflare/sandbox';
+import { parse } from 'jsonc-parser';
 
 import {
     BootstrapResponse,
@@ -954,11 +955,11 @@ export class SandboxSdkClient extends BaseSandboxService {
                 const session = await this.getInstanceSession(instanceId);
                 const wranglerConfigFile = await session.readFile(`/workspace/${instanceId}/wrangler.jsonc`);
                 if (wranglerConfigFile.success) {
-                    const config = parseWranglerConfig(wranglerConfigFile.content);
-                    if (config.name !== projectName) {
+                    const config = parse(wranglerConfigFile.content) as { name?: string } | null;
+                    if (config?.name !== projectName) {
                         this.logger.warn('Wrangler config name does not match project name; overriding', {
                             instanceId,
-                            configName: config.name,
+                            configName: config?.name,
                             projectName,
                         });
                     }
