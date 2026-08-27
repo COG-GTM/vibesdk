@@ -37,6 +37,9 @@ interface VaultSession {
 
 export class UserSecretsStore extends DurableObject<Env> {
 	private session: VaultSession | null = null;
+
+	/** WebSocket that established the current session; CRUD is restricted to it */
+	private sessionWs: WebSocket | null = null;
 	
 	/** Ticket manager for WebSocket authentication */
 	private ticketManager = new WsTicketManager();
@@ -92,12 +95,16 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	}
 
-	async webSocketClose(_ws: WebSocket): Promise<void> {
-		this.clearSession();
+	async webSocketClose(ws: WebSocket): Promise<void> {
+		if (ws === this.sessionWs) {
+			this.clearSession();
+		}
 	}
 
 	async webSocketError(ws: WebSocket): Promise<void> {
-		this.clearSession();
+		if (ws === this.sessionWs) {
+			this.clearSession();
+		}
 		ws.close(1011, 'WebSocket error');
 	}
 
@@ -115,12 +122,15 @@ export class UserSecretsStore extends DurableObject<Env> {
 			createdAt: now,
 			lastAccessedAt: now,
 		};
+		this.sessionWs = ws;
 
 		this.sendWs(ws, { type: 'vault_session_ready' });
 	}
 
 	private handleSessionClose(ws: WebSocket): void {
-		this.clearSession();
+		if (ws === this.sessionWs) {
+			this.clearSession();
+		}
 		this.sendWs(ws, { type: 'vault_session_closed' });
 	}
 
@@ -138,7 +148,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_stored',
@@ -201,7 +211,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleListSecrets(ws: WebSocket, data: { requestId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secrets_list',
@@ -242,7 +252,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleGetSecret(ws: WebSocket, data: { requestId: string; secretId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_value',
@@ -292,7 +302,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 
 	private handleDeleteSecret(ws: WebSocket, data: { requestId: string; secretId: string }): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_deleted',
@@ -334,7 +344,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 		}
 	): void {
 		// Validate session
-		const sessionCheck = this.validateAndRefreshSession();
+		const sessionCheck = this.validateAndRefreshSession(ws);
 		if (!sessionCheck.valid) {
 			this.sendWs(ws, {
 				type: 'vault_secret_updated',
@@ -405,13 +415,15 @@ export class UserSecretsStore extends DurableObject<Env> {
 	// ========== SESSION AND VALIDATION HELPERS ==========
 
 	/**
-	 * Validates session exists and is not expired.
+	 * Validates session exists, is not expired, and belongs to the requesting WebSocket.
 	 * Returns error response if invalid, or updates lastAccessedAt and returns valid.
 	 */
-	private validateAndRefreshSession():
+	private validateAndRefreshSession(
+		ws: WebSocket
+	):
 		| { valid: true }
 		| { valid: false; error: string; errorType: 'vault_locked' | 'session_expired' } {
-		if (!this.session) {
+		if (!this.session || ws !== this.sessionWs) {
 			return { valid: false, error: 'Vault is locked', errorType: 'vault_locked' };
 		}
 		if (Date.now() - this.session.lastAccessedAt > SESSION_TIMEOUT_MS) {
@@ -463,6 +475,7 @@ export class UserSecretsStore extends DurableObject<Env> {
 			this.session.sk.fill(0);
 		}
 		this.session = null;
+		this.sessionWs = null;
 	}
 
 	private sendWs(ws: WebSocket, data: Record<string, unknown>): void {
