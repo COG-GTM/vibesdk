@@ -81,6 +81,9 @@ describe('handleSpacePreview', () => {
 		expect(setCookie).toContain('HttpOnly');
 		expect(setCookie).toContain('Path=/space/space-a/preview/main');
 		expect(setCookie).toContain('SameSite=Lax');
+		expect(res.headers.get('Content-Security-Policy')).toContain('sandbox');
+		expect(res.headers.get('Content-Security-Policy')).not.toContain('allow-same-origin');
+		expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
 	});
 
 	it('forwards a request carrying a valid preview cookie (no ?t=)', async () => {
@@ -106,6 +109,9 @@ describe('handleSpacePreview', () => {
 			'main',
 		);
 		expect(res.status).toBe(200);
+		expect(res.headers.get('Content-Security-Policy')).toContain('sandbox');
+		expect(res.headers.get('Content-Security-Policy')).not.toContain('allow-same-origin');
+		expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
 	});
 
 	it('returns 401 when neither token nor cookie is present', async () => {
@@ -164,6 +170,17 @@ describe('handleSpacePreview', () => {
 		expect(setCookie).toContain('SameSite=None');
 		expect(setCookie).toContain('Secure');
 		expect(setCookie).toContain('Partitioned');
+		expect(res.headers.get('Content-Security-Policy')).toBeNull();
+		expect(res.headers.get('Cross-Origin-Opener-Policy')).toBeNull();
+		expect(setCookie).toBe(
+			buildPreviewCookie({
+				token,
+				spaceName: 'space-a',
+				branch: 'main',
+				crossSite: true,
+				secure: true,
+			}),
+		);
 		// The generated app never sees the token.
 		expect(new URL(capture.lastRequest!.url).searchParams.get('t')).toBeNull();
 	});

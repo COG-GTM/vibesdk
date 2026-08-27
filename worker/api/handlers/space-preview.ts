@@ -9,6 +9,7 @@ import { AppService } from '../../database/services/AppService';
 import { RateLimitService } from '../../services/rate-limit/rateLimits';
 import { getGlobalConfigurableSettings } from '../../config';
 import { RateLimitExceededError } from 'shared/types/errors';
+import { PREVIEW_SANDBOX_CSP } from 'shared/constants/preview-sandbox';
 import { JWTUtils } from '../../utils/jwtUtils';
 
 const SPACE_PREVIEW_ROUTE_PATTERN = /^\/space\/([^/]+)\/preview\/([^/]+)(?:\/.*)?$/;
@@ -82,6 +83,31 @@ function isWebSocketResponse(response: Response): boolean {
 }
 
 /**
+ * Isolate generated app content from the platform origin.
+ *
+ * Without a separate CUSTOM_PREVIEW_DOMAIN the preview is served from the
+ * platform's own origin, so `CSP: sandbox` (no `allow-same-origin`) is what
+ * keeps attacker-authored app code out of the platform's cookies, storage and
+ * credentialed API surface — the iframe `sandbox` attribute alone does not
+ * cover a preview link opened directly in a tab. On a separate preview domain
+ * the content is already cross-origin and is left untouched.
+ */
+function applyPreviewIsolationHeaders(env: Env, response: Response): Response {
+	if (isSeparatePreviewDomain(env) || isWebSocketResponse(response)) {
+		return response;
+	}
+	const headers = new Headers(response.headers);
+	headers.set('Content-Security-Policy', PREVIEW_SANDBOX_CSP);
+	headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+	headers.set('X-Content-Type-Options', 'nosniff');
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
+}
+
+/**
  * Confirm the token's embedded `previewVersion` still matches the app's current
  * value. A visibility toggle bumps `previewVersion` (see AppService), so a token
  * minted while public is rejected after a public->private toggle. Read from the
@@ -144,7 +170,10 @@ export async function handleSpacePreview(
 		if (claims && (await isPreviewVersionCurrent(env, spaceName, claims))) {
 			const limited = await enforcePreviewRateLimit(env, cookieToken, request);
 			if (limited) return limited;
-			return forwardToSpacePreview(request, env, spaceName);
+			return applyPreviewIsolationHeaders(
+				env,
+				await forwardToSpacePreview(request, env, spaceName),
+			);
 		}
 	}
 
@@ -155,7 +184,10 @@ export async function handleSpacePreview(
 		if (claims && (await isPreviewVersionCurrent(env, spaceName, claims))) {
 			const limited = await enforcePreviewRateLimit(env, queryToken, request);
 			if (limited) return limited;
-			const response = await forwardToSpacePreview(request, env, spaceName);
+			const response = applyPreviewIsolationHeaders(
+				env,
+				await forwardToSpacePreview(request, env, spaceName),
+			);
 			if (isWebSocketResponse(response)) {
 				return response;
 			}
