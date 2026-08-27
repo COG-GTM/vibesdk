@@ -6,6 +6,8 @@ import { BaseController } from '../baseController';
 import { ApiResponse, ControllerResponse } from '../types';
 import { RouteContext } from '../../types/route-context';
 import { createLogger } from '../../../logger';
+import { validateWebSocketOrigin } from '../../../middleware/security/websocket';
+import { hasTicketParam } from '../../../middleware/auth/ticketAuth';
 import type {
 	VaultStatusResponse,
 	VaultConfigResponse,
@@ -75,6 +77,13 @@ export class UserSecretsController extends BaseController {
 		context: RouteContext
 	): Promise<Response> {
 		const userId = context.user!.id;
+
+		// Origin validation only for non-ticket auth (ticket auth is origin-agnostic)
+		const isTicketAuth = hasTicketParam(request);
+		if (!isTicketAuth && !validateWebSocketOrigin(request, env)) {
+			return new Response('Forbidden: Invalid origin', { status: 403 });
+		}
+
 		this.logger.info('Vault WebSocket connection request', { userId });
 
 		try {
